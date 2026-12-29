@@ -50,6 +50,8 @@
             --product-intune: #4a7c59;
             --product-sccm: #967a2f;
             --product-exchange: #b44133;
+            --product-windows-installer: #2f7d87;
+            --product-windows-update: #a85c32;
         }
 
         :root.dark {
@@ -80,6 +82,8 @@
             --product-intune: #7cb88a;
             --product-sccm: #d4b862;
             --product-exchange: #d4806f;
+            --product-windows-installer: #63b4be;
+            --product-windows-update: #d99266;
         }
 
         body {
@@ -628,7 +632,7 @@
 
         function escapeHtml(str) {
             if (!str) return '';
-            return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+            return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
         }
 
         const PRODUCT_COLORS = {
@@ -637,6 +641,8 @@
             'Intune': 'var(--product-intune)',
             'SCCM': 'var(--product-sccm)',
             'Exchange': 'var(--product-exchange)',
+            'Windows Installer': 'var(--product-windows-installer)',
+            'Windows Update': 'var(--product-windows-update)',
         };
 
         async function loadErrors() {
@@ -693,7 +699,20 @@
         function populateFilters() {
             const counts = {};
             allErrors.forEach(e => { counts[e.product] = (counts[e.product] || 0) + 1; });
-            const order = ['Entra ID', 'Microsoft Graph', 'Intune', 'SCCM', 'Exchange'];
+            const preferredOrder = [
+                'Entra ID',
+                'Microsoft Graph',
+                'Intune',
+                'SCCM',
+                'Exchange',
+                'Windows Installer',
+                'Windows Update',
+            ];
+            const known = new Set(preferredOrder);
+            const dynamicProducts = Object.keys(counts)
+                .filter(p => p && !known.has(p))
+                .sort((a, b) => a.localeCompare(b));
+            const order = [...preferredOrder, ...dynamicProducts];
             const pf = document.getElementById('productFilters');
             pf.innerHTML =
                 '<button class="ptab active" data-product="all">All <span class="ptab-count">' + allErrors.length + '</span></button>' +
@@ -785,12 +804,12 @@
             const msg = e.message && e.message.length > 130 ? e.message.slice(0, 130).replace(/\s+\S*$/, '') + '\u2026' : (e.message || '');
             const fixTag = e.hasResolution ? '<span class="tag-sep">\u00b7</span><span class="tag tag-fix">\u2713 FIX</span>' : '';
             const d = Math.min(delay, 200);
-            const safeCode = escapeHtml(e.code).replace(/'/g, '&#39;');
+            const escapedCode = escapeHtml(e.code);
 
             return '<div class="error-row anim-in" style="animation-delay:' + d + 'ms;--row-accent:' + ac + '" ' +
-                'data-code="' + escapeHtml(e.code) + '" data-product="' + escapeHtml(e.product) + '" onclick="toggleRow(this)">' +
+                'data-code="' + escapedCode + '" data-product="' + escapeHtml(e.product) + '">' +
                 '<div class="row-main">' +
-                    '<div class="row-code">' + escapeHtml(e.code) + '</div>' +
+                    '<div class="row-code">' + escapedCode + '</div>' +
                     '<div class="row-body">' +
                         '<div class="row-msg">' + escapeHtml(msg) + '</div>' +
                         '<div class="row-meta">' +
@@ -801,7 +820,7 @@
                         '</div>' +
                     '</div>' +
                     '<div class="row-actions">' +
-                        '<button class="copy-btn" onclick="event.stopPropagation();copyCode(this,\'' + safeCode + '\')" title="Copy">' +
+                        '<button type="button" class="copy-btn" data-code="' + escapedCode + '" title="Copy">' +
                             '<svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="1" stroke-width="2"/><path d="M5 15H4a1 1 0 01-1-1V4a1 1 0 011-1h10a1 1 0 011 1v1" stroke-width="2"/></svg>' +
                             '<span class="tip">Copied</span>' +
                         '</button>' +
@@ -886,7 +905,7 @@
             if (err.source_file) {
                 const url = getDocUrl(product, err.source_file);
                 html += '<div class="detail-source">Source: ' +
-                    (url ? '<a href="' + url + '" target="_blank" rel="noopener">' + escapeHtml(err.source_file) + '</a>' :
+                    (url ? '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(err.source_file) + '</a>' :
                     escapeHtml(err.source_file)) + '</div>';
             }
             html += '</div>';
@@ -895,14 +914,54 @@
         }
 
         function getDocUrl(product, sourceFile) {
+            if (!sourceFile) return null;
+            const trimmed = String(sourceFile).trim();
+            if (!trimmed) return null;
+
+            // Direct URLs (e.g. tplant.com.au or learn.microsoft.com) — allow http(s) only
+            if (/^https?:\/\//i.test(trimmed)) {
+                try {
+                    const parsed = new URL(trimmed);
+                    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+                        return parsed.href;
+                    }
+                } catch {
+                    return null;
+                }
+                return null;
+            }
+
+            // Reject any other URI scheme (e.g. javascript:, data:)
+            if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null;
+
+            const cleanPath = trimmed.replace(/^\/+/, '');
+
+            // SupportArticles-docs paths across Entra ID, Intune, SCCM, Exchange, etc.
+            if (cleanPath.startsWith('support/')) {
+                return 'https://github.com/MicrosoftDocs/SupportArticles-docs/blob/main/' + cleanPath;
+            }
+
+            // MicrosoftDocs/memdocs is private; map intune/ and configmgr paths to Microsoft Learn
+            if (cleanPath.startsWith('intune/')) {
+                return 'https://learn.microsoft.com/en-us/' + cleanPath.replace(/\.md$/i, '');
+            }
+
+            // Windows Update Learn reference page(s)
+            if (product === 'Windows Update') {
+                const slug = cleanPath.replace(/\.md$/i, '');
+                if (slug.startsWith('windows/')) {
+                    return 'https://learn.microsoft.com/en-us/' + slug;
+                }
+                return 'https://learn.microsoft.com/en-us/windows/deployment/update/' + slug;
+            }
+
             const map = {
                 'Entra ID': 'https://github.com/MicrosoftDocs/entra-docs/blob/main/',
                 'Microsoft Graph': 'https://github.com/microsoftgraph/microsoft-graph-docs-contrib/blob/main/',
-                'Intune': 'https://github.com/MicrosoftDocs/memdocs/blob/main/',
-                'SCCM': 'https://github.com/MicrosoftDocs/memdocs/blob/main/',
                 'Exchange': 'https://github.com/MicrosoftDocs/SupportArticles-docs/blob/main/',
+                'Windows Installer': 'https://github.com/MicrosoftDocs/win32/blob/docs/',
             };
-            return map[product] ? map[product] + sourceFile : null;
+            return map[product] ? map[product] + cleanPath : null;
         }
 
         function serializeState() {
@@ -990,6 +1049,19 @@
                 e.preventDefault();
                 toggleRow(rows[focusedCardIndex]);
             }
+        });
+
+        document.getElementById('errorsGrid').addEventListener('click', function(e) {
+            const copyBtn = e.target.closest('.copy-btn');
+            if (copyBtn) {
+                e.stopPropagation();
+                const code = copyBtn.dataset.code || copyBtn.closest('.error-row')?.dataset.code || '';
+                copyCode(copyBtn, code);
+                return;
+            }
+            if (e.target.closest('a')) return;
+            const row = e.target.closest('.error-row');
+            if (row) toggleRow(row);
         });
 
         document.getElementById('searchInput').addEventListener('input', debounce(filterErrors, 180));

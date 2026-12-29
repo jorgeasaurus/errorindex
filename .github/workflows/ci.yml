@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Check public/index.html inline JS syntax
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, tempfile
+          html = open("public/index.html", encoding="utf-8").read()
+          scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL | re.IGNORECASE)
+          assert scripts, "No <script> blocks found in public/index.html"
+          for idx, body in enumerate(scripts, 1):
+              with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True) as f:
+                  f.write(body)
+                  f.flush()
+                  subprocess.run(["node", "--check", f.name], check=True)
+          print(f"Validated {len(scripts)} inline script block(s)")
+          PY

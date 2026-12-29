@@ -9,22 +9,28 @@ for error code tables and sections, and produces:
 Usage:
     python3 scripts/scrape_errors.py [--workdir DIR]
 
-The workdir defaults to a temporary 'docs_work' directory that is cleaned up after.
+Without --workdir, a temporary directory is created and cleaned up automatically.
+When --workdir DIR is given, clones live in a temporary subdirectory inside DIR
+and only that scraper-created subdirectory is removed on exit.
 Uses only Python stdlib — no pip dependencies.
 """
 
+import argparse
 import html as _html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -100,14 +106,13 @@ SOURCES = [
     },
     {
         "product": "Exchange",
-        "repo": "https://github.com/MicrosoftDocs/SupportArticles-docs.git",
-        "sparse_paths": [
-            "support/azure",
-            "support/exchange-online",
-            "support/exchange",
-        ],
+        "url": "https://learn.microsoft.com/en-us/troubleshoot/exchange/email-delivery/ndr/non-delivery-reports-in-exchange-online",
         "parser": "parse_exchange",
-        "tag": "support-azure",
+    },
+    {
+        "product": "Exchange",
+        "url": "https://learn.microsoft.com/en-us/exchange/mail-flow/non-delivery-reports-and-bounce-messages/non-delivery-reports-and-bounce-messages",
+        "parser": "parse_exchange",
     },
     {
         "product": "Windows Installer",
@@ -135,7 +140,7 @@ SOURCES = [
 def clone_sparse(repo_url: str, dest: Path, sparse_paths: list[str]) -> bool:
     """Shallow clone with sparse checkout. Returns True on success."""
     if dest.exists():
-        subprocess.run(["rm", "-rf", str(dest)], check=True)
+        shutil.rmtree(dest)
     try:
         subprocess.run(
             ["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", repo_url, str(dest)],
@@ -695,68 +700,143 @@ def categorize_sccm_error(path: str) -> str:
     return "General"
 
 
-def parse_exchange(repo_dir: Path) -> list[dict]:
-    """Parse Exchange/mail-related error codes from SupportArticles and docs."""
+def classify_exchange_column(header: str) -> str:
+    """Map an Exchange/NDR table header to an output field.
+
+    Checks resolution and text columns (description/message/cause/reason)
+    before identifier columns (error/code/ndr/status) so headers such as
+    "Error description" or "Status message" are not misclassified as codes.
+    """
+    k = " ".join(header.lower().replace("-", " ").replace("_", " ").split())
+    if any(x in k for x in ("resolution", "solution", "fix", "action")):
+        return "resolution"
+    if any(x in k for x in ("description", "message", "cause", "reason", "details", "information")):
+        return "message"
+    if any(x in k for x in ("enhanced status", "error", "code", "ndr", "status")):
+        return "code"
+    return ""
+
+
+def _is_exchange_doc(rel_path: str, text_lower: str) -> bool:
+    """Return True if a repo markdown file is genuinely Exchange/NDR documentation."""
+    norm = rel_path.replace("\\", "/").lstrip("/").lower()
+    parts = norm.split("/")
+    # Explicitly exclude Azure support docs (AKS/ACR/Functions/Firewall/RHEL, etc.)
+    if norm.startswith("support/azure/") or (parts and parts[0] == "azure"):
+        return False
+    if any(seg in norm for seg in ("exchange", "/ndr/", "non-delivery", "nondelivery", "mail-flow", "smtp")):
+        return True
+    return any(
+        kw in text_lower
+        for kw in (
+            "exchange online",
+            "exchange server",
+            "non-delivery report",
+            "nondelivery report",
+            "enhanced status code",
+        )
+    )
+
+
+_EXCHANGE_NDR_RE = re.compile(r"(?:[45]\d{2}\s+)?[45]\.\d+\.\d+(?:-\d+)?")
+
+
+def _expand_exchange_codes(raw_code: str) -> list[str]:
+    """Extract one or more error codes from an Exchange table cell.
+
+    Splits compound NDR cells such as "5.4.6 or 5.4.14" into individual codes
+    while preserving single codes like "550 5.1.20" or "4.7.500-699".
+    """
+    code = raw_code.strip()
+    if not code:
+        return []
+    matches = _EXCHANGE_NDR_RE.findall(code)
+    if matches:
+        # Handle shorthand like "5.7.13 or 135" -> keep full match "5.7.13" plus "5.7.135"
+        shorthand = re.match(r"^([45]\.\d+\.)(\d+)\s+or\s+(\d+)$", code, re.IGNORECASE)
+        if shorthand:
+            prefix, first, second = shorthand.groups()
+            return [f"{prefix}{first}", f"{prefix}{second}"]
+        # Preserve unique order
+        return list(dict.fromkeys(m.strip() for m in matches))
+    return [code]
+
+
+def _parse_exchange_md(text: str, source_file: str) -> list[dict]:
+    """Parse Exchange/NDR error codes from markdown text."""
     errors = []
 
-    for md_file in find_md_files(repo_dir):
-        text = read_md(md_file)
-        if not text:
-            continue
-        # Only process files that mention exchange, mail, or NDR
-        text_lower = text.lower()
-        if not any(kw in text_lower for kw in ("exchange", "mail", "ndr", "smtp",
-                                                  "non-delivery", "transport")):
-            continue
+    table_rows = parse_md_table(text)
+    for row in table_rows:
+        raw_code = ""
+        message = ""
+        description = ""
+        resolution = ""
 
-        rel_path = str(md_file.relative_to(repo_dir))
-
-        table_rows = parse_md_table(text)
-        for row in table_rows:
-            code = ""
-            message = ""
-            description = ""
-            resolution = ""
-
-            for key in row:
-                val = row[key]
-                if not val:
-                    continue
-                k = key.lower()
-                if any(x in k for x in ("error", "code", "ndr", "status", "enhanced status")):
-                    if not code:
-                        code = val
-                elif any(x in k for x in ("description", "message", "cause", "reason")):
-                    if not message:
-                        message = val
-                    elif not description:
-                        description = val
-                elif any(x in k for x in ("resolution", "solution", "fix", "action")):
+        for key in row:
+            val = row[key]
+            if not val:
+                continue
+            kind = classify_exchange_column(key)
+            if kind == "resolution":
+                if not resolution:
                     resolution = val
+            elif kind == "message":
+                if not message:
+                    message = val
+                elif not description:
+                    description = val
+            elif kind == "code":
+                if not raw_code:
+                    raw_code = val
 
+        for code in _expand_exchange_codes(raw_code):
             if code and len(code) > 1:
                 errors.append({
                     "code": code,
-                    "category": categorize_exchange_error(code, rel_path),
+                    "category": categorize_exchange_error(code, source_file),
                     "message": message[:300],
                     "description": description[:500],
                     "resolution": resolution[:500],
-                    "source_file": rel_path,
+                    "source_file": source_file,
                 })
 
-        # NDR codes like 4.x.x or 5.x.x
-        if re.search(r"[45]\.\d+\.\d+", text):
-            blocks = extract_error_blocks(text, r"[45]\.\d+\.\d+")
-            for block in blocks:
-                if not any(e["code"] == block["code"] for e in errors):
-                    errors.append({
-                        "code": block["code"],
-                        "category": "NDR",
-                        "message": block["message"],
-                        "description": block["description"],
-                        "resolution": "",
-                        "source_file": rel_path,
-                    })
+    # NDR codes like 4.x.x or 5.x.x in headings
+    if re.search(r"[45]\.\d+\.\d+", text):
+        blocks = extract_error_blocks(text, r"[45]\.\d+\.\d+")
+        for block in blocks:
+            if not any(e["code"] == block["code"] for e in errors):
+                errors.append({
+                    "code": block["code"],
+                    "category": "NDR",
+                    "message": block["message"],
+                    "description": block["description"],
+                    "resolution": "",
+                    "source_file": source_file,
+                })
+
+    return errors
+
+
+def parse_exchange(source_path) -> list[dict]:
+    """Parse Exchange/NDR error codes from a Learn URL or local docs repo."""
+    errors = []
+
+    if isinstance(source_path, str) and source_path.startswith("http"):
+        html = fetch_url_text(source_path, patient=True)
+        if html:
+            md = html_content_to_markdown(html)
+            if md:
+                errors.extend(_parse_exchange_md(md, source_path))
+    elif isinstance(source_path, Path) and source_path.exists():
+        for md_file in find_md_files(source_path):
+            rel_path = str(md_file.relative_to(source_path))
+            text = read_md(md_file)
+            if not text:
+                continue
+            if not _is_exchange_doc(rel_path, text.lower()):
+                continue
+            errors.extend(_parse_exchange_md(text, rel_path))
 
     print(f"  Exchange: {len(errors)} errors")
     return errors
@@ -764,7 +844,7 @@ def parse_exchange(repo_dir: Path) -> list[dict]:
 
 def categorize_exchange_error(code: str, path: str) -> str:
     p = path.lower()
-    if "ndr" in p or "non-delivery" in p or re.match(r"[45]\.\d+\.\d+", code):
+    if "ndr" in p or "non-delivery" in p or re.match(r"(?:[45]\d{2}\s+)?[45]\.\d+\.\d+", code):
         return "NDR"
     if "mail-flow" in p or "transport" in p:
         return "Mail Flow"
@@ -1239,7 +1319,7 @@ def materialize_learn_sparse(dest: Path, sparse_paths: list[str]) -> bool:
         return False
 
     if dest.exists():
-        subprocess.run(["rm", "-rf", str(dest)], check=True)
+        shutil.rmtree(dest)
     dest.mkdir(parents=True)
 
     lock = threading.Lock()
@@ -1640,20 +1720,20 @@ PARSERS = {
 
 # ── Validation & Deduplication ────────────────────────────────────────────────
 
-# Pattern: looks like an actual error code, not a sentence
+# Pattern: looks like an actual error code, not a sentence or status word
 _CODE_PATTERNS = re.compile(
     r"^("
-    r"AADSTS\d+|"                          # Entra: AADSTS50001
-    r"0x[0-9a-fA-F]+|"                     # Hex: 0x80cf0001
-    r"-?\d{5,}|"                           # Large numeric: -2147024891
-    r"\d{1,5}|"                            # Short numeric: 0, 87, 3010, 1603
-    r"[A-Z][A-Z0-9_]{2,}|"                # Symbolic: ERROR_SUCCESS, WU_E_*
-    r"[45]\.\d+\.\d+|"                     # NDR: 5.1.1
-    r"[A-Z]{2,}\d+|"                       # Mixed: MP_E_INVALID_CONTENT
-    r"HR[A-Z_]+|"                          # HRESULT aliases
-    r"\d+(\s*,\s*0x[0-9a-fA-F]+)?"        # SCCM: -2147418113, 0x8000ffff
+    r"AADSTS\d+|"                             # Entra: AADSTS50001
+    r"0x[0-9a-fA-F]+|"                        # Hex: 0x80cf0001
+    r"-?\d{1,10}|"                            # Numeric: 0, 87, 1603, 3010, -2147024891
+    r"(?:[45]\d{2}\s+)?[45]\.\d+\.\d+(?:-\d+)?|"  # Exchange NDR: 5.1.1, 550 5.1.20, 4.7.500-699
+    r"[A-Z][A-Z0-9]*_[A-Z0-9_]+|"             # Symbolic: ERROR_SUCCESS, WU_E_*, MP_E_*
+    r"[A-Z]{2,}\d+[A-Z0-9_]*|"                # Alphanumeric: HTTP404, E001
+    r"[A-Z][A-Za-z0-9]*_[A-Za-z0-9_]+|"       # Mixed underscored: Request_BadRequest, SchemaError_AllOf
+    r"(?:[A-Z]+[a-z0-9]+){2,}[A-Za-z0-9]*"    # PascalCase: BotIdIsNotGuid, InvalidPolicyId
     r")$"
 )
+_NUMERIC_OR_HEX_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|-?\d{1,10})$")
 
 
 def normalize_error_code(entry: dict) -> dict:
@@ -1675,23 +1755,20 @@ def normalize_error_code(entry: dict) -> dict:
 
 
 def is_valid_error_code(code: str) -> bool:
-    """Reject entries where 'code' is actually a sentence or message."""
+    """Reject entries where 'code' is actually a sentence, status label, or non-code."""
     if not code or len(code) > 60:
         return False
-    # Reject if it looks like a sentence (starts with quote, or has many spaces)
+    code = code.strip()
+    if not code:
+        return False
+    # Reject if it looks like a sentence or quote
     if code.startswith('"') or code.startswith("'") or code.startswith(">"):
         return False
-    if code.count(" ") > 4:
-        return False
-    # Must match at least one known code pattern
-    # But also allow short alphanumeric codes we might not anticipate
-    clean = code.split(",")[0].strip()  # handle "123, 0x..." format
-    if _CODE_PATTERNS.match(clean):
-        return True
-    # Allow any code that's short and doesn't look like natural language
-    if len(code) <= 25 and not any(c in code for c in ".!?") and code[0].isupper():
-        return True
-    return False
+    # Comma-separated numeric/hex lists like "-2147418113, 0x8000ffff" or "0x80240438, 0x80CF0438"
+    if "," in code:
+        parts = [p.strip() for p in code.split(",") if p.strip()]
+        return len(parts) > 1 and all(_NUMERIC_OR_HEX_RE.match(p) for p in parts)
+    return bool(_CODE_PATTERNS.match(code))
 
 
 def is_valid_message(msg: str) -> bool:
@@ -1714,6 +1791,17 @@ def is_valid_message(msg: str) -> bool:
     if len(msg.strip()) < 3:
         return False
     return True
+
+
+def is_valid_entry(entry: dict) -> bool:
+    """Return True when an entry has a valid code, valid message, and non-empty message or description."""
+    if not is_valid_error_code(entry.get("code", "")):
+        return False
+    msg = (entry.get("message") or "").strip()
+    desc = (entry.get("description") or "").strip()
+    if not msg and not desc:
+        return False
+    return is_valid_message(msg)
 
 
 def _entry_text_len(entry: dict) -> int:
@@ -1816,8 +1904,40 @@ def collapse_by_code(errors: list[dict]) -> list[dict]:
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def main():
-    workdir = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == "--workdir" else Path("docs_work")
+@contextmanager
+def scrape_workdir(user_workdir: Path | str | None = None):
+    """Yield a scratch directory for cloned repos and clean up ONLY what we create.
+
+    When ``user_workdir`` is None, creates a standalone temporary directory via
+    ``tempfile.TemporaryDirectory`` and removes it on exit.
+    When ``user_workdir`` is provided, ensures it exists and creates a dedicated
+    temporary subdirectory inside it; only that scraper-created subdirectory is
+    removed on exit, never ``user_workdir`` itself or any pre-existing contents.
+    """
+    if user_workdir is None:
+        with tempfile.TemporaryDirectory(prefix="errorindex_docs_") as tmp:
+            yield Path(tmp)
+        return
+
+    base = Path(user_workdir)
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="errorindex_work_", dir=str(base)) as tmp:
+        yield Path(tmp)
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Scrape Microsoft documentation for error codes.")
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        default=None,
+        help="Optional parent directory for temporary repo clones (only scraper-created subdirs are removed).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None):
+    args = _parse_args(argv)
 
     PRODUCTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -1825,7 +1945,7 @@ def main():
     product_errors: dict[str, list[dict]] = defaultdict(list)
     cloned_repos: dict[str, Path] = {}  # repo_url+tag -> local path
 
-    # Windows Update is one Learn page fetched after the Intune/SCCM crawl.
+    # Windows Update and Exchange are Learn pages fetched alongside the Intune/SCCM crawl.
     # Run 45551106926 got HTTP 403 there. Pull those pages first, while the
     # client is not rate-limited, and reuse the body later.
     for source in SOURCES:
@@ -1835,57 +1955,54 @@ def main():
         print(f"Prefetching {url}")
         fetch_url_text(url, timeout=60, quiet=False, patient=True)
 
-    for source in SOURCES:
-        product = source["product"]
-        tag = source.get("tag", "")
-        parser_fn = PARSERS[source["parser"]]
+    with scrape_workdir(args.workdir) as workdir:
+        for source in SOURCES:
+            product = source["product"]
+            tag = source.get("tag", "")
+            parser_fn = PARSERS[source["parser"]]
 
-        # URL-based source (no git clone needed)
-        if "url" in source:
-            url = source["url"]
+            # URL-based source (no git clone needed)
+            if "url" in source:
+                url = source["url"]
+                print(f"\n{'─' * 60}")
+                print(f"Processing: {product}")
+                print(f"  URL: {url}")
+                errors = parser_fn(url)
+                for e in errors:
+                    e["product"] = product
+                product_errors[product].extend(errors)
+                continue
+
+            repo_key = source["repo"] + "::" + tag + "::" + "|".join(sorted(source.get("sparse_paths", [])))
             print(f"\n{'─' * 60}")
-            print(f"Processing: {product}")
-            print(f"  URL: {url}")
-            errors = parser_fn(url)
+            print(f"Processing: {product}" + (f" ({tag})" if tag else ""))
+            print(f"  Repo: {source['repo']}")
+
+            # Reuse clone if same repo+tag already cloned, else clone fresh
+            if repo_key in cloned_repos:
+                dest = cloned_repos[repo_key]
+            else:
+                slug = product.lower().replace(" ", "_") + ("_" + tag if tag else "")
+                dest = workdir / slug
+                ok = clone_sparse(source["repo"], dest, source["sparse_paths"])
+                if not ok and source["repo"].rstrip("/").endswith("MicrosoftDocs/memdocs.git"):
+                    # The repo is no longer public (clone exits 128). The same
+                    # trees are still published on Learn, including the renamed
+                    # software-update agent page (ref-agent-error-codes.md).
+                    print("  memdocs clone failed; reading learn.microsoft.com instead")
+                    ok = materialize_learn_sparse(dest, source["sparse_paths"])
+                if not ok:
+                    print(f"  Skipping {product} (clone failed)")
+                    continue
+                cloned_repos[repo_key] = dest
+
+            errors = parser_fn(dest)
+
+            # Tag each error with product
             for e in errors:
                 e["product"] = product
+
             product_errors[product].extend(errors)
-            continue
-
-        repo_key = source["repo"] + "::" + tag + "::" + "|".join(sorted(source.get("sparse_paths", [])))
-        print(f"\n{'─' * 60}")
-        print(f"Processing: {product}" + (f" ({tag})" if tag else ""))
-        print(f"  Repo: {source['repo']}")
-
-        # Reuse clone if same repo+tag already cloned, else clone fresh
-        if repo_key in cloned_repos:
-            dest = cloned_repos[repo_key]
-        else:
-            slug = product.lower().replace(" ", "_") + ("_" + tag if tag else "")
-            dest = workdir / slug
-            ok = clone_sparse(source["repo"], dest, source["sparse_paths"])
-            if not ok and source["repo"].rstrip("/").endswith("MicrosoftDocs/memdocs.git"):
-                # The repo is no longer public (clone exits 128). The same
-                # trees are still published on Learn, including the renamed
-                # software-update agent page (ref-agent-error-codes.md).
-                print("  memdocs clone failed; reading learn.microsoft.com instead")
-                ok = materialize_learn_sparse(dest, source["sparse_paths"])
-            if not ok:
-                print(f"  Skipping {product} (clone failed)")
-                continue
-            cloned_repos[repo_key] = dest
-
-        errors = parser_fn(dest)
-
-        # Tag each error with product
-        for e in errors:
-            e["product"] = product
-
-        product_errors[product].extend(errors)
-
-    # Clean up all cloned repos
-    if workdir.exists():
-        subprocess.run(["rm", "-rf", str(workdir)], check=False)
 
     # Normalize, validate, deduplicate per product
     all_errors = []
@@ -1898,8 +2015,8 @@ def main():
         raw = product_errors[product]
         # Normalize codes (split AADSTS123: message, strip quotes)
         normalized = [normalize_error_code(e) for e in raw]
-        # Filter out invalid codes (sentences, empty, too long) and garbage messages
-        valid = [e for e in normalized if is_valid_error_code(e["code"]) and is_valid_message(e.get("message", ""))]
+        # Filter out invalid codes (sentences, status labels, empty) and empty/garbage messages
+        valid = [e for e in normalized if is_valid_entry(e)]
         rejected = len(raw) - len(valid)
         if rejected:
             print(f"  {product}: rejected {rejected} invalid codes")
