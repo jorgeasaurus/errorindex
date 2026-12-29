@@ -11,12 +11,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   update-data:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # Unpaced scrape was ~14 min. Learn pacing stretched the Intune phase from
     # 8m16s to 17m49s (~2.15x), so a full paced run is ~30 min before the
     # patient 403 backoff (up to ~3 min) and short crawl retries. 30 cancelled
@@ -31,12 +33,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
       - name: Scrape error documentation
         run: python3 scripts/scrape_errors.py
@@ -83,15 +88,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: public
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
