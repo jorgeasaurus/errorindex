@@ -1734,6 +1734,13 @@ _CODE_PATTERNS = re.compile(
     r")$"
 )
 _NUMERIC_OR_HEX_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|-?\d{1,10})$")
+# Documented single-word API error codes (e.g. Microsoft Graph) that lack underscores or internal capitals
+_KNOWN_SINGLE_WORD_CODES = frozenset({
+    "Forbidden",
+    "Unauthorized",
+    "Unauthenticated",
+    "Gone",
+})
 
 
 def normalize_error_code(entry: dict) -> dict:
@@ -1764,6 +1771,8 @@ def is_valid_error_code(code: str) -> bool:
     # Reject if it looks like a sentence or quote
     if code.startswith('"') or code.startswith("'") or code.startswith(">"):
         return False
+    if code in _KNOWN_SINGLE_WORD_CODES:
+        return True
     # Comma-separated numeric/hex lists like "-2147418113, 0x8000ffff" or "0x80240438, 0x80CF0438"
     if "," in code:
         parts = [p.strip() for p in code.split(",") if p.strip()]

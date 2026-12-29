@@ -287,6 +287,8 @@ class CodeValidationTest(unittest.TestCase):
             "SchemaError_AllOf",
             "BotIdIsNotGuid",
             "InvalidPolicyId",
+            "Forbidden",
+            "Unauthorized",
             "5.1.1",
             "550 5.1.20",
             "432 4.3.2",
